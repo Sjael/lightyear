@@ -1,4 +1,5 @@
 use crate::channel::builder::Transport;
+use crate::channel::receive::PacketAck;
 use crate::channel::registry::{ChannelId, ChannelRegistry};
 use crate::channel::send::SendFlushOutcome;
 use crate::error::TransportError;
@@ -137,7 +138,7 @@ impl TransportPlugin {
                     let newly_acked_packets = transport
                         .packet_manager
                         .header_manager
-                        .process_recv_packet_header(&header, time.elapsed());
+                        .read_recv_packet_acks(&header, time.elapsed());
 
                     #[cfg(feature = "std")]
                     par_commands.command_scope(|mut commands| {
@@ -172,7 +173,17 @@ impl TransportPlugin {
                         });
                     }
 
+                    // A packet is acked as soon as it arrives, except one carrying a fragment: that
+                    // is acked only once its channel has stored the fragment. A fragment refused
+                    // for lack of room, or one that failed to parse, then looks lost to the peer,
+                    // and a reliable sender resends it.
                     let mut packet_type = header.get_packet_type();
+                    if packet_type.uncompressed_variant() != PacketType::DataFragment {
+                        transport
+                            .packet_manager
+                            .header_manager
+                            .ack_recv_packet(&header);
+                    }
                     if packet_type.is_compressed() {
                         let compressed_payload = cursor.take_remaining();
                         let decompressed_payload =
@@ -211,7 +222,7 @@ impl TransportPlugin {
                             bytes = fragment_data.bytes.len(),
                             "received channel fragment"
                         );
-                        transport
+                        let packet_ack = transport
                             .receivers
                             .get_mut(&channel_id)
                             .ok_or(PacketError::ChannelNotFound)?
@@ -220,6 +231,12 @@ impl TransportPlugin {
                                 remote_sent_tick: tick,
                                 compression: transport.compression,
                             })?;
+                        if packet_ack == PacketAck::Ack {
+                            transport
+                                .packet_manager
+                                .header_manager
+                                .ack_recv_packet(&header);
+                        }
                     }
                     // read single message data
                     while cursor.has_remaining() {

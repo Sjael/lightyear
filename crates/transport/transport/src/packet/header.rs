@@ -196,22 +196,42 @@ impl PacketHeaderManager {
         });
     }
 
-    /// Process the header of a received packet (update ack metadata)
-    ///
-    /// Returns the packets newly acknowledged by this header.
-    ///
-    /// The returned slice borrows manager-owned scratch storage. Its allocation is retained and
-    /// reused by the next call instead of creating a new `Vec` for every received packet.
+    /// Process the header of a received packet: record the packet as received so our next
+    /// header acks it, and read the acks it carries for our packets.
+    #[cfg(test)]
     pub(crate) fn process_recv_packet_header(
         &mut self,
         header: &PacketHeader,
         real: Duration,
     ) -> &[(PacketId, Duration)] {
-        self.newly_acked_packet_scratch.clear();
-        // update the receive buffer
-        self.stats_manager.received_packet();
+        self.ack_recv_packet(header);
+        self.read_recv_packet_acks(header, real)
+    }
+
+    /// Record a received packet, so the headers we send from now on ack it.
+    ///
+    /// A packet left unrecorded looks lost to the peer, and a reliable sender resends what it
+    /// carried.
+    pub(crate) fn ack_recv_packet(&mut self, header: &PacketHeader) {
         self.recv_buffer.recv_packet(header.packet_id);
         self.ack_pending |= header.packet_type.is_ack_eliciting();
+    }
+
+    /// Read the acks a received packet's header carries for the packets we sent, and count the
+    /// packet in the receive stats. It does not ack the packet itself; see
+    /// [`Self::ack_recv_packet`].
+    ///
+    /// Returns the packets newly acknowledged by this header.
+    ///
+    /// The returned slice borrows manager-owned scratch storage. Its allocation is retained and
+    /// reused by the next call instead of creating a new `Vec` for every received packet.
+    pub(crate) fn read_recv_packet_acks(
+        &mut self,
+        header: &PacketHeader,
+        real: Duration,
+    ) -> &[(PacketId, Duration)] {
+        self.newly_acked_packet_scratch.clear();
+        self.stats_manager.received_packet();
 
         // read the ack information (ack id + ack bitfield) from the received header, and update
         // the list of our sent packets that have not been acked yet

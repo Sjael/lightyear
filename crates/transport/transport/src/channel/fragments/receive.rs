@@ -30,7 +30,42 @@ use tracing::{trace, warn};
 /// visible world at once; a refused message on a reliable channel is never resent.
 pub(crate) const MAX_FRAGMENTED_MESSAGE_BYTES: usize = 1 << 20;
 
+/// The most half-built messages one channel holds at once: messages with some fragments in and
+/// some still missing.
+///
+/// Without it a hostile peer could start up to 65,536 messages per channel (every message id),
+/// each up to [`MAX_FRAGMENTED_MESSAGE_BYTES`]. A fragment that would start one more is
+/// dropped, and the packet that carried it is not acked, so a reliable sender resends it.
+///
+/// Normal play stays far below it. Replication sends a channel at most one message per tick
+/// (64 a second at 64 Hz), and the fragments of one message are sent together, so a message is
+/// half-built only between their arrivals. It lingers when a fragment is lost: on a reliable
+/// channel until the resend arrives a round trip or two later, on an unreliable one until it
+/// expires. Reaching 64 takes every message for a second losing a fragment on a reliable
+/// channel, or one message in three for three seconds on an unreliable one.
+pub(crate) const MAX_HALF_BUILT_MESSAGES: usize = 64;
+
+/// What the receiver did with one fragment.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum FragmentReceived {
+    /// The fragment completed its message: the tick of the first fragment that arrived, and
+    /// the whole payload.
+    Complete(Tick, Bytes),
+    /// The fragment was stored, and its message still misses fragments.
+    Stored,
+    /// The fragment was dropped for good: its message claims more fragments than
+    /// [`MAX_FRAGMENTED_MESSAGE_BYTES`] allows.
+    Dropped,
+    /// The channel already holds [`MAX_HALF_BUILT_MESSAGES`] half-built messages, and this
+    /// fragment would start another. Nothing was stored; the same fragment arriving again once
+    /// a message completes or expires is stored as usual.
+    NoRoom,
+}
+
 /// `FragmentReceiver` is used to reconstruct fragmented messages
+///
+/// It holds at most [`MAX_HALF_BUILT_MESSAGES`] half-built messages, and [`Self::expire`]
+/// drops each one a set time after its last fragment arrived.
 #[derive(Debug)]
 pub struct FragmentReceiver {
     fragment_messages: HashMap<MessageId, FragmentConstructor>,
@@ -50,34 +85,49 @@ impl FragmentReceiver {
         self.fragment_size = fragment_size;
     }
 
+    /// How many half-built messages the receiver holds.
+    #[cfg(test)]
+    pub(crate) fn half_built(&self) -> usize {
+        self.fragment_messages.len()
+    }
+
     /// The most fragments a message may claim at the current fragment size.
     fn max_fragments(&self) -> usize {
         MAX_FRAGMENTED_MESSAGE_BYTES.div_ceil(self.fragment_size.max(1))
     }
 
-    /// Discard all messages for which the latest fragment was received before the cleanup time
-    /// (i.e. we probably lost some fragments and we will never complete the message)
-    ///
-    /// If we don't keep track of the last received time, we will never clean up the messages.
-    pub fn cleanup(&mut self, cleanup_time: Duration) {
-        self.fragment_messages.retain(|_, c| {
-            c.last_received
-                .map(|t| t > cleanup_time)
-                .unwrap_or_else(|| true)
-        })
+    /// Drop every half-built message whose last fragment arrived more than `discard_after`
+    /// before `now`: its missing fragments are probably lost. Calls `on_expired` with each
+    /// dropped message's id.
+    pub(crate) fn expire(
+        &mut self,
+        now: Duration,
+        discard_after: Duration,
+        mut on_expired: impl FnMut(MessageId),
+    ) {
+        if self.fragment_messages.is_empty() {
+            return;
+        }
+        self.fragment_messages.retain(|message_id, constructor| {
+            let keep = now.saturating_sub(constructor.last_received) <= discard_after;
+            if !keep {
+                on_expired(*message_id);
+            }
+            keep
+        });
     }
 
-    /// Receive a fragment of a FragmentData message.
+    /// Receive a fragment of a FragmentData message, which arrived at `current_time`.
     ///
     /// When we complete the final message by aggregating all fragments, we will return the
     /// `remote_sent_tick` associated with the first fragment received.
-    pub fn receive_fragment(
+    pub(crate) fn receive_fragment(
         &mut self,
         fragment: FragmentData,
         remote_sent_tick: Tick,
-        current_time: Option<Duration>,
+        current_time: Duration,
         compression: CompressionConfig,
-    ) -> Result<Option<(Tick, Bytes)>> {
+    ) -> Result<FragmentReceived> {
         let num_fragments = fragment.num_fragments.0;
         let fragment_index = fragment.fragment_id.0;
         if num_fragments == 0 {
@@ -98,20 +148,33 @@ impl FragmentReceiver {
                     "dropped a fragment of message {:?} claiming {num_fragments} fragments, over the limit of {max_fragments} ({MAX_FRAGMENTED_MESSAGE_BYTES} bytes)",
                     fragment.message_id
                 );
-                return Ok(None);
+                return Ok(FragmentReceived::Dropped);
             }
         };
         let fragment_index = usize::try_from(fragment_index)
             .map_err(|_| ChannelReceiveError::FragmentedMessageSizeOverflow)?;
 
         let message_id = fragment.message_id;
+        if self.fragment_messages.len() >= MAX_HALF_BUILT_MESSAGES
+            && !self.fragment_messages.contains_key(&message_id)
+        {
+            warn!(
+                "dropped a fragment of message {message_id:?}: the channel already holds {MAX_HALF_BUILT_MESSAGES} half-built messages"
+            );
+            return Ok(FragmentReceived::NoRoom);
+        }
         let fragment_compression = fragment.compression;
         let fragment_size = self.fragment_size;
         let fragment_message = self
             .fragment_messages
             .entry(message_id)
             .or_insert_with(|| {
-                FragmentConstructor::new(remote_sent_tick, num_fragments, fragment_size)
+                FragmentConstructor::new(
+                    remote_sent_tick,
+                    num_fragments,
+                    fragment_size,
+                    current_time,
+                )
             });
         if fragment_message.num_fragments != num_fragments {
             return Err(ChannelReceiveError::FragmentCountMismatch {
@@ -137,10 +200,10 @@ impl FragmentReceiver {
             self.fragment_messages.remove(&message_id);
             let (tick, payload) = payload;
             return decompress_fragment_payload(fragment_compression, payload, compression)
-                .map(|payload| Some((tick, payload)));
+                .map(|payload| FragmentReceived::Complete(tick, payload));
         }
 
-        Ok(None)
+        Ok(FragmentReceived::Stored)
     }
 }
 
@@ -158,18 +221,25 @@ pub struct FragmentConstructor {
 
     tick: Tick,
     compression: Option<FragmentCompression>,
-    last_received: Option<Duration>,
+    /// When the latest fragment arrived; set when the message is started, so every half-built
+    /// message can expire.
+    last_received: Duration,
 }
 
 impl FragmentConstructor {
-    pub fn new(tick: Tick, num_fragments: usize, fragment_size: usize) -> Self {
+    pub fn new(
+        tick: Tick,
+        num_fragments: usize,
+        fragment_size: usize,
+        started_at: Duration,
+    ) -> Self {
         Self {
             num_fragments,
             fragment_size,
             pieces: Vec::new(),
             tick,
             compression: None,
-            last_received: None,
+            last_received: started_at,
         }
     }
 
@@ -191,7 +261,7 @@ impl FragmentConstructor {
         &mut self,
         fragment_index: usize,
         bytes: &[u8],
-        received_time: Option<Duration>,
+        received_time: Duration,
     ) -> Result<Option<(Tick, Bytes)>> {
         self.last_received = received_time;
 
@@ -297,175 +367,4 @@ fn map_fragment_decompression_error(error: PacketError) -> ChannelReceiveError {
 }
 
 #[cfg(test)]
-mod tests {
-    use crate::channel::fragments::FragmentSender;
-    #[cfg(feature = "compression_lz4")]
-    use crate::packet::compression::CompressionScratch;
-    use crate::packet::message::FragmentIndex;
-    use alloc::vec;
-
-    use super::*;
-
-    fn fragment(index: u64, count: u64) -> FragmentData {
-        FragmentData {
-            message_id: MessageId(9),
-            fragment_id: FragmentIndex(index),
-            num_fragments: FragmentIndex(count),
-            compression: Some(FragmentCompression::None),
-            bytes: Bytes::from_static(&[1]),
-        }
-    }
-
-    #[test]
-    fn oversized_fragment_count_is_dropped_before_anything_is_stored() -> Result<()> {
-        let mut receiver = FragmentReceiver::new();
-        let claimed = 1_000_000_000;
-        assert_eq!(
-            receiver.receive_fragment(
-                fragment(claimed - 1, claimed),
-                Tick(0),
-                None,
-                CompressionConfig::DISABLED,
-            )?,
-            None
-        );
-        assert!(receiver.fragment_messages.is_empty());
-        Ok(())
-    }
-
-    #[test]
-    fn fragment_count_at_the_limit_is_kept() -> Result<()> {
-        let mut receiver = FragmentReceiver::new();
-        let max = receiver.max_fragments() as u64;
-        assert_eq!(
-            receiver.receive_fragment(
-                fragment(max - 1, max),
-                Tick(0),
-                None,
-                CompressionConfig::DISABLED,
-            )?,
-            None
-        );
-        assert_eq!(receiver.fragment_messages.len(), 1);
-        Ok(())
-    }
-
-    #[test]
-    fn fragment_index_outside_count_and_changed_count_are_refused() {
-        let mut receiver = FragmentReceiver::new();
-        assert!(matches!(
-            receiver.receive_fragment(fragment(3, 3), Tick(0), None, CompressionConfig::DISABLED),
-            Err(ChannelReceiveError::InvalidFragmentIndex { .. })
-        ));
-        receiver
-            .receive_fragment(fragment(2, 3), Tick(0), None, CompressionConfig::DISABLED)
-            .unwrap();
-        assert!(matches!(
-            receiver.receive_fragment(fragment(3, 4), Tick(0), None, CompressionConfig::DISABLED),
-            Err(ChannelReceiveError::FragmentCountMismatch { .. })
-        ));
-    }
-
-    #[test]
-    fn test_receiver() -> Result<()> {
-        let mut receiver = FragmentReceiver::new();
-        let num_bytes = (FRAGMENT_SIZE as f32 * 1.5) as usize;
-        let message_bytes = Bytes::from(vec![1u8; num_bytes]);
-        let fragments = FragmentSender::new().build_fragments(MessageId(0), message_bytes.clone());
-
-        assert_eq!(
-            receiver.receive_fragment(
-                fragments[1].clone(),
-                Tick(1),
-                None,
-                CompressionConfig::DISABLED
-            )?,
-            None
-        );
-        assert_eq!(
-            receiver.receive_fragment(
-                fragments[0].clone(),
-                Tick(0),
-                None,
-                CompressionConfig::DISABLED
-            )?,
-            Some((Tick(1), message_bytes.clone()))
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn reassembles_out_of_order_fragments_with_non_default_size() -> Result<()> {
-        let mut sender = FragmentSender::new();
-        sender.set_fragment_size(37);
-        let message_bytes = Bytes::from(vec![3u8; 100]);
-        let fragments = sender.build_fragments(MessageId(4), message_bytes.clone());
-        let mut receiver = FragmentReceiver::new();
-        receiver.set_fragment_size(37);
-
-        assert_eq!(fragments.len(), 3);
-        assert_eq!(
-            receiver.receive_fragment(
-                fragments[2].clone(),
-                Tick(2),
-                None,
-                CompressionConfig::DISABLED,
-            )?,
-            None
-        );
-        assert_eq!(
-            receiver.receive_fragment(
-                fragments[0].clone(),
-                Tick(0),
-                None,
-                CompressionConfig::DISABLED,
-            )?,
-            None
-        );
-        assert_eq!(
-            receiver.receive_fragment(
-                fragments[1].clone(),
-                Tick(1),
-                None,
-                CompressionConfig::DISABLED,
-            )?,
-            Some((Tick(2), message_bytes))
-        );
-        Ok(())
-    }
-
-    #[cfg(feature = "compression_lz4")]
-    #[test]
-    fn compressed_fragments_are_decompressed_after_reassembly() -> Result<()> {
-        let compression = CompressionConfig {
-            min_payload_size: 0,
-            max_decompressed_payload_size: FRAGMENT_SIZE * 4,
-            ..CompressionConfig::LZ4
-        };
-        let mut receiver = FragmentReceiver::new();
-        let message_bytes = Bytes::from(vec![7u8; FRAGMENT_SIZE * 3]);
-        let fragments = FragmentSender::new().build_fragments_for_message(
-            MessageId(1),
-            message_bytes.clone(),
-            compression,
-            &mut CompressionScratch::default(),
-        );
-
-        assert!(fragments.len() < 3);
-        assert_eq!(fragments[0].compression, Some(FragmentCompression::Lz4));
-        assert!(
-            fragments
-                .iter()
-                .skip(1)
-                .all(|fragment| fragment.compression.is_none())
-        );
-
-        let mut result = None;
-        for (index, fragment) in fragments.into_iter().enumerate() {
-            result = receiver.receive_fragment(fragment, Tick(index as u32), None, compression)?;
-        }
-
-        assert_eq!(result, Some((Tick(0), message_bytes)));
-        Ok(())
-    }
-}
+mod tests;

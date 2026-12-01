@@ -5,12 +5,13 @@ use bevy_platform::collections::{HashMap, HashSet};
 use bytes::Bytes;
 use core::time::Duration;
 use lightyear_core::tick::Tick;
+use tracing::{trace, warn};
 
 use crate::channel::builder::{ChannelMode, ChannelSettings};
 use crate::channel::registry::ChannelKind;
 use crate::packet::message::{MessageData, MessageId, ReceiveMessage};
 
-use crate::channel::fragments::FragmentReceiver;
+use crate::channel::fragments::{FragmentReceived, FragmentReceiver};
 
 type Result<T> = core::result::Result<T, ChannelReceiveError>;
 #[derive(thiserror::Error, Debug)]
@@ -48,7 +49,26 @@ pub enum ChannelReceiveError {
     #[error("final fragment has size {actual}, maximum {max}")]
     InvalidFinalFragmentSize { actual: usize, max: usize },
 }
+/// How long an unreliable channel keeps a half-built message after its last fragment arrived.
 const DISCARD_AFTER: Duration = Duration::from_millis(3000);
+
+/// How long a reliable channel keeps a half-built message after its last fragment arrived.
+///
+/// A reliable sender resends every fragment it has no ack for, a round trip or two apart, so
+/// a live peer's message goes this long without a fragment only when its sender has stopped
+/// sending it. Expiry on a reliable channel is final: the stored fragments were acked and are
+/// never sent again, so the channel gives the message up and delivers the ones after it.
+const RELIABLE_DISCARD_AFTER: Duration = Duration::from_secs(30);
+
+/// Whether the packet that carried a received message may be acked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PacketAck {
+    /// The channel took the message (stored, completed, or dropped for good): ack the packet.
+    Ack,
+    /// The channel had no room for the fragment: leave the packet unacked, so a reliable
+    /// sender resends it.
+    Withhold,
+}
 
 type ReceivedMessage = (Tick, Bytes);
 
@@ -79,7 +99,8 @@ enum RecvState {
         pending: MessageId,
         /// Completed messages in completion order, as required by unordered delivery.
         ready: VecDeque<(MessageId, Tick, Bytes)>,
-        /// Exact IDs received at or after `pending`, used for duplicate suppression.
+        /// Exact IDs completed or given up at or after `pending`, used for duplicate
+        /// suppression.
         received: HashSet<MessageId>,
     },
     ReliableOrdered {
@@ -87,6 +108,8 @@ enum RecvState {
         pending: MessageId,
         /// Exact completed-message lookup; order is anchored by `pending`, not the map.
         ready: HashMap<MessageId, ReceivedMessage>,
+        /// Message IDs at or after `pending` that expired half-built; delivery skips them.
+        given_up: HashSet<MessageId>,
     },
     ReliableSequenced {
         ready: Option<(Tick, Bytes, MessageId)>,
@@ -116,6 +139,7 @@ impl ChannelReceive {
             ChannelMode::OrderedReliable(_) => RecvState::ReliableOrdered {
                 pending: MessageId::default(),
                 ready: HashMap::default(),
+                given_up: HashSet::default(),
             },
             ChannelMode::SequencedReliable(_) => RecvState::ReliableSequenced {
                 ready: None,
@@ -140,33 +164,39 @@ impl ChannelReceive {
         self.fragments.set_fragment_size(fragment_size);
     }
 
+    /// Advance the channel's clock, and expire the half-built messages whose last fragment
+    /// arrived too long ago.
     pub(crate) fn update(&mut self, now: Duration) {
         self.current_time = now;
-        if self.state.expires_fragments() {
-            self.fragments
-                .cleanup(self.current_time.saturating_sub(DISCARD_AFTER));
-        }
+        let discard_after = self.state.discard_after();
+        let state = &mut self.state;
+        self.fragments
+            .expire(now, discard_after, |message_id| state.give_up(message_id));
     }
 
-    pub(crate) fn buffer_recv(&mut self, message: ReceiveMessage) -> Result<()> {
+    pub(crate) fn buffer_recv(&mut self, message: ReceiveMessage) -> Result<PacketAck> {
         let message_id = message.data.message_id();
         if !self.state.prepare_receive(message_id)? {
-            return Ok(());
+            return Ok(PacketAck::Ack);
         }
 
         let completed = match message.data {
             MessageData::Single(single) => Some((message.remote_sent_tick, single.bytes)),
-            MessageData::Fragment(fragment) => self.fragments.receive_fragment(
+            MessageData::Fragment(fragment) => match self.fragments.receive_fragment(
                 fragment,
                 message.remote_sent_tick,
-                self.state.expires_fragments().then_some(self.current_time),
+                self.current_time,
                 message.compression,
-            )?,
+            )? {
+                FragmentReceived::Complete(tick, bytes) => Some((tick, bytes)),
+                FragmentReceived::Stored | FragmentReceived::Dropped => None,
+                FragmentReceived::NoRoom => return Ok(PacketAck::Withhold),
+            },
         };
         if let Some((tick, bytes)) = completed {
             self.state.push_completed(message_id, tick, bytes);
         }
-        Ok(())
+        Ok(PacketAck::Ack)
     }
 
     /// Removes and returns the next message accepted by the channel's delivery policy.
@@ -176,11 +206,51 @@ impl ChannelReceive {
 }
 
 impl RecvState {
-    fn expires_fragments(&self) -> bool {
-        matches!(
-            self,
-            Self::UnreliableUnordered { .. } | Self::UnreliableSequenced { .. }
-        )
+    /// How long a half-built message is kept after its last fragment arrived.
+    fn discard_after(&self) -> Duration {
+        match self {
+            Self::UnreliableUnordered { .. } | Self::UnreliableSequenced { .. } => DISCARD_AFTER,
+            Self::ReliableUnordered { .. }
+            | Self::ReliableOrdered { .. }
+            | Self::ReliableSequenced { .. } => RELIABLE_DISCARD_AFTER,
+        }
+    }
+
+    /// A half-built message expired and will never complete. A reliable channel that waits for
+    /// every message ID in turn marks it done, so the messages after it are still delivered.
+    fn give_up(&mut self, message_id: MessageId) {
+        match self {
+            Self::UnreliableUnordered { .. } | Self::UnreliableSequenced { .. } => {
+                trace!(?message_id, "expired a half-built message");
+            }
+            // A newer message supersedes it; nothing waits for it.
+            Self::ReliableSequenced { .. } => {
+                warn!(?message_id, "expired a half-built reliable message");
+            }
+            Self::ReliableUnordered {
+                pending, received, ..
+            } => {
+                warn!(?message_id, "gave up a half-built reliable message");
+                if message_id - *pending < 0 || !received.insert(message_id) {
+                    return;
+                }
+                if *pending == message_id {
+                    while received.remove(pending) {
+                        *pending += 1;
+                    }
+                }
+            }
+            Self::ReliableOrdered {
+                pending,
+                ready,
+                given_up,
+            } => {
+                warn!(?message_id, "gave up a half-built reliable message");
+                if message_id - *pending >= 0 && !ready.contains_key(&message_id) {
+                    given_up.insert(message_id);
+                }
+            }
+        }
     }
 
     fn prepare_receive(&mut self, message_id: Option<MessageId>) -> Result<bool> {
@@ -209,9 +279,15 @@ impl RecvState {
                 let message_id = message_id.ok_or(ChannelReceiveError::MissingMessageId)?;
                 Ok(message_id - *pending >= 0 && !received.contains(&message_id))
             }
-            Self::ReliableOrdered { pending, ready } => {
+            Self::ReliableOrdered {
+                pending,
+                ready,
+                given_up,
+            } => {
                 let message_id = message_id.ok_or(ChannelReceiveError::MissingMessageId)?;
-                Ok(message_id - *pending >= 0 && !ready.contains_key(&message_id))
+                Ok(message_id - *pending >= 0
+                    && !ready.contains_key(&message_id)
+                    && !given_up.contains(&message_id))
             }
             Self::ReliableSequenced {
                 ready,
@@ -301,7 +377,14 @@ impl RecvState {
                 }
                 Some((tick, bytes, Some(message_id)))
             }
-            Self::ReliableOrdered { pending, ready } => {
+            Self::ReliableOrdered {
+                pending,
+                ready,
+                given_up,
+            } => {
+                while given_up.remove(pending) {
+                    *pending += 1;
+                }
                 let (tick, bytes) = ready.remove(pending)?;
                 let message_id = *pending;
                 *pending += 1;
@@ -312,208 +395,4 @@ impl RecvState {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::channel::builder::ReliableSettings;
-    use crate::packet::compression::CompressionConfig;
-    use crate::packet::message::SingleData;
-
-    struct TestChannel;
-
-    fn message(id: Option<u16>, tick: u32, bytes: &'static [u8]) -> ReceiveMessage {
-        ReceiveMessage {
-            data: SingleData::new(id.map(MessageId), Bytes::from_static(bytes)).into(),
-            remote_sent_tick: Tick(tick),
-            compression: CompressionConfig::DISABLED,
-        }
-    }
-
-    fn channel(mode: ChannelMode) -> ChannelReceive {
-        ChannelReceive::new(
-            ChannelKind::of::<TestChannel>(),
-            &ChannelSettings {
-                mode,
-                ..ChannelSettings::default()
-            },
-        )
-    }
-
-    #[test]
-    fn every_channel_mode_constructs_one_channel_receive() {
-        for mode in [
-            ChannelMode::UnorderedUnreliable,
-            ChannelMode::UnorderedUnreliableWithAcks,
-            ChannelMode::SequencedUnreliable,
-            ChannelMode::UnorderedReliable(ReliableSettings::default()),
-            ChannelMode::OrderedReliable(ReliableSettings::default()),
-            ChannelMode::SequencedReliable(ReliableSettings::default()),
-        ] {
-            assert_eq!(
-                channel(mode).channel_kind(),
-                ChannelKind::of::<TestChannel>()
-            );
-        }
-    }
-
-    #[test]
-    fn ordered_reliable_waits_for_the_missing_sequence() {
-        let mut channel = channel(ChannelMode::OrderedReliable(ReliableSettings::default()));
-        channel.buffer_recv(message(Some(1), 1, b"one")).unwrap();
-        assert_eq!(channel.read_message(), None);
-        channel.buffer_recv(message(Some(0), 0, b"zero")).unwrap();
-        assert_eq!(channel.read_message().unwrap().2, Some(MessageId(0)));
-        assert_eq!(channel.read_message().unwrap().2, Some(MessageId(1)));
-    }
-
-    #[test]
-    fn ordered_reliable_buffers_across_message_id_rollover() {
-        let mut channel = channel(ChannelMode::OrderedReliable(ReliableSettings::default()));
-        let RecvState::ReliableOrdered { pending, .. } = &mut channel.state else {
-            unreachable!()
-        };
-        *pending = MessageId(u16::MAX);
-
-        channel.buffer_recv(message(Some(0), 0, b"zero")).unwrap();
-        assert_eq!(channel.read_message(), None);
-        channel
-            .buffer_recv(message(Some(u16::MAX), 1, b"max"))
-            .unwrap();
-
-        assert_eq!(channel.read_message().unwrap().2, Some(MessageId(u16::MAX)));
-        assert_eq!(channel.read_message().unwrap().2, Some(MessageId(0)));
-    }
-
-    #[test]
-    fn unordered_unreliable_modes_do_not_expose_message_ids() {
-        for mode in [
-            ChannelMode::UnorderedUnreliable,
-            ChannelMode::UnorderedUnreliableWithAcks,
-        ] {
-            let mut channel = channel(mode);
-            channel
-                .buffer_recv(message(Some(42), 3, b"payload"))
-                .unwrap();
-            assert_eq!(channel.read_message().unwrap().2, None);
-        }
-    }
-
-    #[test]
-    fn sequenced_unreliable_rejects_messages_older_than_the_latest_seen() {
-        let mut channel = channel(ChannelMode::SequencedUnreliable);
-        channel.buffer_recv(message(Some(2), 2, b"newest")).unwrap();
-        channel.buffer_recv(message(Some(1), 1, b"stale")).unwrap();
-        let received = channel.read_message().unwrap();
-        assert_eq!(received.1, Bytes::from_static(b"newest"));
-        assert_eq!(received.2, Some(MessageId(2)));
-        assert_eq!(channel.read_message(), None);
-    }
-
-    #[test]
-    fn sequenced_unreliable_replaces_buffered_messages_and_rejects_duplicates() {
-        let mut channel = channel(ChannelMode::SequencedUnreliable);
-        channel.buffer_recv(message(Some(0), 0, b"zero")).unwrap();
-        channel.buffer_recv(message(Some(1), 1, b"one")).unwrap();
-        channel.buffer_recv(message(Some(2), 2, b"two")).unwrap();
-        channel
-            .buffer_recv(message(Some(2), 3, b"duplicate"))
-            .unwrap();
-
-        let received = channel.read_message().unwrap();
-        assert_eq!(received.1, Bytes::from_static(b"two"));
-        assert_eq!(received.2, Some(MessageId(2)));
-        assert_eq!(channel.read_message(), None);
-
-        channel
-            .buffer_recv(message(Some(2), 4, b"late duplicate"))
-            .unwrap();
-        assert_eq!(channel.read_message(), None);
-    }
-
-    #[test]
-    fn unordered_reliable_advances_across_messages_received_out_of_order() {
-        let mut channel = channel(ChannelMode::UnorderedReliable(ReliableSettings::default()));
-        channel.buffer_recv(message(Some(1), 1, b"one")).unwrap();
-        assert_eq!(channel.read_message().unwrap().2, Some(MessageId(1)));
-        channel.buffer_recv(message(Some(0), 0, b"zero")).unwrap();
-        assert_eq!(channel.read_message().unwrap().2, Some(MessageId(0)));
-        channel
-            .buffer_recv(message(Some(1), 2, b"duplicate"))
-            .unwrap();
-        assert_eq!(channel.read_message(), None);
-    }
-
-    #[test]
-    fn unordered_reliable_advances_and_deduplicates_across_message_id_rollover() {
-        let mut channel = channel(ChannelMode::UnorderedReliable(ReliableSettings::default()));
-        let RecvState::ReliableUnordered { pending, .. } = &mut channel.state else {
-            unreachable!()
-        };
-        *pending = MessageId(u16::MAX);
-
-        channel.buffer_recv(message(Some(0), 0, b"zero")).unwrap();
-        channel
-            .buffer_recv(message(Some(u16::MAX), 1, b"max"))
-            .unwrap();
-
-        assert_eq!(channel.read_message().unwrap().2, Some(MessageId(0)));
-        assert_eq!(channel.read_message().unwrap().2, Some(MessageId(u16::MAX)));
-        let RecvState::ReliableUnordered { pending, .. } = &channel.state else {
-            unreachable!()
-        };
-        assert_eq!(*pending, MessageId(1));
-
-        channel
-            .buffer_recv(message(Some(u16::MAX), 2, b"duplicate max"))
-            .unwrap();
-        channel
-            .buffer_recv(message(Some(0), 3, b"duplicate zero"))
-            .unwrap();
-        assert_eq!(channel.read_message(), None);
-    }
-
-    #[test]
-    fn sequenced_reliable_exposes_only_the_newest_buffered_message() {
-        let mut channel = channel(ChannelMode::SequencedReliable(ReliableSettings::default()));
-        channel.buffer_recv(message(Some(0), 0, b"zero")).unwrap();
-        channel.buffer_recv(message(Some(1), 1, b"one")).unwrap();
-        let received = channel.read_message().unwrap();
-        assert_eq!(received.1, Bytes::from_static(b"one"));
-        assert_eq!(received.2, Some(MessageId(1)));
-        assert_eq!(channel.read_message(), None);
-    }
-
-    #[test]
-    fn sequenced_reliable_does_not_redeliver_after_drain() {
-        let mut channel = channel(ChannelMode::SequencedReliable(ReliableSettings::default()));
-        channel.buffer_recv(message(Some(1), 1, b"one")).unwrap();
-        assert_eq!(channel.read_message().unwrap().2, Some(MessageId(1)));
-
-        channel
-            .buffer_recv(message(Some(1), 2, b"duplicate"))
-            .unwrap();
-        assert_eq!(channel.read_message(), None);
-    }
-
-    #[test]
-    fn sequenced_reliable_accepts_the_newest_message_across_message_id_rollover() {
-        let mut channel = channel(ChannelMode::SequencedReliable(ReliableSettings::default()));
-        let RecvState::ReliableSequenced {
-            newest_seen,
-            newest_completed,
-            ..
-        } = &mut channel.state
-        else {
-            unreachable!()
-        };
-        *newest_seen = Some(MessageId(u16::MAX));
-        *newest_completed = Some(MessageId(u16::MAX));
-
-        channel
-            .buffer_recv(message(Some(0), 1, b"after wrap"))
-            .unwrap();
-
-        let received = channel.read_message().unwrap();
-        assert_eq!(received.1, Bytes::from_static(b"after wrap"));
-        assert_eq!(received.2, Some(MessageId(0)));
-    }
-}
+mod tests;
